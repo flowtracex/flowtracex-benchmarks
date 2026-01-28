@@ -1,98 +1,125 @@
-# Flink NDR Benchmark: Scaling 300+ Security Use Cases at 30k EPS
+# Flink NDR Benchmark: Evaluating 300+ Security Use Cases at 30k EPS
 
-![Flink Version](https://img.shields.io/badge/Flink-1.18+-blue?style=flat-square) 
+![Flink Version](https://img.shields.io/badge/Flink-1.18+-blue?style=flat-square)
 ![Python Version](https://img.shields.io/badge/Python-3.x-green?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)
 
-## 📌 Project Overview
-This repository contains a high-performance benchmarking study focused on **Network Detection and Response (NDR)** using **Apache Flink (PyFlink)**. 
+## Project Overview
 
-The core objective was to determine the most efficient architecture for executing **300+ complex security use cases** (DNS Tunneling, DGA, Beaconing, and Data Exfiltration) at a production scale of **30,000 events/second (EPS)** while minimizing infrastructure costs on limited hardware.
+This repository contains a benchmarking study evaluating Apache Flink for real-time
+Network Detection and Response (NDR/XDR) workloads using PyFlink.
 
----
+The goal is to compare different Flink execution approaches while running
+300+ security detection use cases under a sustained input rate of ~30,000
+events per second (EPS) on limited hardware.
 
-## 📊 Benchmark Results (The "Truth" in Numbers)
-Tests were conducted on a 100k event sample with 50 windowed aggregations on a **4-vCPU GCP Instance**.
-
-| Implementation | Total Time | Throughput | Performance |
-| :--- | :--- | :--- | :--- |
-| **Pure Flink SQL** | **12.53s** | **7,978 eps** | **Baseline (100%)** |
-| **SQL + Light UDF** | **16.49s** | **6,063 eps** | **76% (32% slower)** |
-| **SQL + Heavy UDF*** | **17.87s** | **5,595 eps** | **70% (43% slower)** |
-| **DataStream API** | **27.67s** | **3,614 eps** | **45% (55% slower)** |
-
-*\*Heavy UDF includes an intentional 100x MD5 hash per call to isolate computation vs. serialization overhead.*
+This benchmark documents observed behavior under a controlled setup.
+It is not intended to represent the maximum throughput capability of Apache Flink.
 
 ---
 
-## 🔍 The "Python Tax": Identifying the Real Bottleneck
-A common myth is that Python logic is "too slow" for stream processing. This study proves that the bottleneck is actually the **Serialization Bridge**.
+## Benchmark Summary (Observed Results)
 
-### Overhead Breakdown:
-* **Serialization (JVM ↔ Python):** 3.96s (**74%** of total UDF overhead).
-* **Computation Logic:** 1.38s (**26%** of total UDF overhead).
+Tests were executed on a fixed 100k-event dataset with 50 windowed aggregations
+on a 4-vCPU GCP instance.
 
-**Finding:** Crossing the boundary between the Flink JVM and the Python sidecar process via gRPC/IPC costs **3x more** than the actual security computation logic.
+| Implementation | Total Time | Observed Throughput | Relative Performance |
+|----------------|------------|---------------------|----------------------|
+| Pure Flink SQL | ~12.5 s | ~8,000 EPS | Baseline |
+| SQL + Light Python UDF | ~16.5 s | ~6,000 EPS | ~75% of baseline |
+| SQL + Heavy Python UDF* | ~18.0 s | ~5,600 EPS | ~70% of baseline |
+| DataStream API | ~27.5 s | ~3,600 EPS | ~45% of baseline |
 
----
+\* Heavy UDF includes an intentional ~100× MD5 hash per call to separate
+computation cost from serialization overhead.
 
-## 🏗 Schema & Use Case Definitions
-
-### Input Data (Zeek-style DNS Logs)
-| Field | Type | Role in Detection |
-| :--- | :--- | :--- |
-| `src_ip` | STRING | Entity tracking for behavioral windows. |
-| `query_length` | INT | Primary indicator for **DNS Tunneling**. |
-| `response_code` | INT | RCODE 3 triggers **NXDOMAIN Storm** alerts. |
-| `bytes_sent` | INT | Tracks **Data Exfiltration** volume. |
-| `ttl` | INT | Low values indicate **Fast Flux** malware. |
-
-### Detection Logic Example (30s Windows)
-* **Tunneling:** `AVG(query_length) > 200`
-* **Exfiltration:** `SUM(bytes_sent) > 500,000`
-* **DGA:** `COUNT(DISTINCT query_domain) > 50`
-* **Threat Score:** Weighted sum of all 300 triggered flags.
+> All values are rounded and represent observed results in this specific environment.
 
 ---
 
-## 💡 Why Pure SQL Wins for NDR
-1. **Blink Planner Optimizer:** Performs **Projection Pruning**—it only processes the specific bytes needed for the flags, ignoring packet noise.
-2. **Mini-Batching:** SQL buffers records in memory to reduce expensive State-Backend (I/O) hits.
-3. **Zero-Copy:** Data never leaves the JVM, eliminating the "Python Tax" entirely.
-4. **Declarative Simplicity:** 300 use cases can be expressed in ~500 lines of SQL vs. 5,000+ lines of DataStream state management.
+## Python UDF Overhead (Key Observation)
+
+The benchmark highlights the relative cost of Python UDF execution:
+
+- JVM ↔ Python serialization: ~4.0 s (~75%)
+- Detection logic execution: ~1.4 s (~25%)
+
+**Observation:**  
+In this workload, cross-language serialization overhead was higher than
+the actual detection logic cost.
 
 ---
 
-## 💰 Scalability & Cloud ROI
-To maintain a stable **30,000 EPS** production load:
+## Input Schema & Detection Model
 
-| Metric | Pure SQL | DataStream API |
-| :--- | :--- | :--- |
-| **Required Parallelism** | 6 Workers | 30 Workers |
-| **Monthly Infrastructure** | **$2,400** | **$12,000** |
-| **Dev Time** | 2 Weeks | 8-12 Weeks |
+### Input Events (Zeek-style DNS telemetry)
 
-**ROI:** Using Pure SQL provides an **80% reduction in cloud costs** and finishes development **10 weeks faster**.
+| Field | Type | Purpose |
+|------|------|---------|
+| src_ip | STRING | Entity-based aggregation |
+| query_length | INT | DNS tunneling indicators |
+| response_code | INT | NXDOMAIN anomaly detection |
+| bytes_sent | INT | Data exfiltration tracking |
+| ttl | INT | Fast-flux indicators |
+
+### Example Detection Logic (30s Windows)
+
+- Tunneling: `AVG(query_length) > 200`
+- Exfiltration: `SUM(bytes_sent) > 500000`
+- DGA: `COUNT(DISTINCT query_domain) > 50`
+- Threat score: weighted aggregation of triggered rules
 
 ---
 
-## 💻 Environment Setup
+## Execution Model Notes
 
-### Hardware Info
-- **Machine:** Ubuntu 22.04.5 LTS
-- **CPU:** 4 vCPUs (Intel Xeon @ 2.20GHz)
-- **RAM:** 11GB
+Based on this benchmark:
 
-### Reproducing the Results
-```bash
-# Clone the repository
-git clone [https://github.com/your-username/flink-ndr-benchmark.git](https://github.com/your-username/flink-ndr-benchmark.git)
+- Flink SQL benefited from planner optimizations and JVM-only execution
+- Python UDFs introduced additional overhead due to cross-language serialization
+- DataStream API required more explicit state handling and showed lower observed throughput
 
-# Install PyFlink
-pip install apache-flink
+Results are workload- and configuration-dependent.
 
-# Execute Benchmark 1 (Pure SQL)
-python ben_puresql.py
+---
 
-# Execute Benchmark 2 (DataStream)
-python ben_datastream.py
+## Scalability Notes (Illustrative Only)
+
+| Metric | Flink SQL | DataStream API |
+|-------|-----------|----------------|
+| Estimated Parallelism | ~6 | ~30 |
+| Relative Resource Cost | Lower | Higher |
+| Implementation Effort | Lower | Higher |
+
+These values are indicative and depend on tuning, hardware, and workload design.
+
+---
+
+## Test Environment
+
+**Hardware**
+- OS: Ubuntu 22.04.5 LTS
+- CPU: 4 vCPU (Intel Xeon @ 2.20 GHz)
+- RAM: 11 GB
+
+**Software**
+- Apache Flink: 1.18
+- Runtime: PyFlink
+- Deployment: Single-node / local cluster
+
+---
+
+## Reproducibility
+
+All benchmark code and configurations are included in this repository.
+Users are encouraged to run the benchmarks in their own environments
+to observe performance under different conditions.
+
+---
+
+## Disclaimer
+
+This repository reports rounded, observed benchmark results.
+It does not claim performance limits or guarantees.
+Apache Flink can achieve significantly higher throughput
+with appropriate tuning and cluster sizing.
